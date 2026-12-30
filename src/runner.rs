@@ -304,8 +304,9 @@ impl Report {
         self.failed
     }
 
-    pub fn print(&self) {
-        println!(
+    pub fn print(&self, mut out: impl std::io::Write) -> std::io::Result<()> {
+        writeln!(
+            out,
             "{}  |  records {}  |  files {}",
             if self.replayed_from_disk {
                 "Saved control"
@@ -314,7 +315,7 @@ impl Report {
             },
             self.control.records.len(),
             self.control.files.len()
-        );
+        )?;
         for case in &self.cases {
             let result = if case.passed { "PASS" } else { "FAIL" };
             let recovery = case
@@ -322,37 +323,43 @@ impl Report {
                 .as_ref()
                 .map(|r| format!(", then {} during recovery", r.checkpoint))
                 .unwrap_or_default();
-            println!(
+            writeln!(
+                out,
                 "{result}  #{} after {}{}  |  {}  |  recovery attempts {}",
                 case.id,
                 case.checkpoint,
                 recovery,
-                case.after_crash.status(),
+                case.recovery_crash
+                    .as_ref()
+                    .map_or(&case.after_crash, |r| &r.after_crash)
+                    .status(),
                 case.attempts.len()
-            );
+            )?;
             if !case.passed {
                 for (i, attempt) in case.attempts.iter().enumerate() {
                     if attempt.exit != 0 {
-                        println!(
+                        writeln!(
+                            out,
                             "      attempt {} exited {}  {:?}",
                             i + 1,
                             attempt.exit,
                             attempt.stderr
-                        );
+                        )?;
                     }
                 }
                 for issue in &case.issues {
-                    println!("      {issue}");
+                    writeln!(out, "      {issue}")?;
                 }
             }
         }
         if let Some(id) = &self.saved_case {
-            println!("Saved failure #{id}");
+            writeln!(out, "Saved failure #{id}")?;
         }
-        println!(
+        writeln!(
+            out,
             "Cases tested {}  |  failed {}",
             self.cases.len(),
             self.failed()
-        );
+        )
     }
 }

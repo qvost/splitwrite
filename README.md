@@ -9,6 +9,8 @@ Splitwrite runs a control, kills a fresh worker at each checkpoint, restarts rec
 On Linux 5.3 or newer with pidfds enabled, install stable Rust and a C compiler. The binary includes SQLite.
 
 ```sh
+git clone https://github.com/qvost/splitwrite.git
+cd splitwrite
 cargo install --locked --path .
 splitwrite demo                      # Expected exit code 1
 splitwrite replay 1 --json           # Inspect the broken move
@@ -18,9 +20,23 @@ splitwrite demo --fixed --journal delete
 
 The broken importer fails after the rename and again after the uncommitted SQL update. Both retries look for the old file. The [fixed importer](src/demo.rs) commits a destination before moving the photo. Recovery checks that intent and resumes the move or completes the pending row update.
 
+Run `splitwrite replay 1 --attempts 1` to see the first failure with a single recovery attempt.
+
+```text
+Control passed  |  records 2  |  files 2
+FAIL  #1 after renamed  |  SQLite integrity ok  |  recovery attempts 1
+      attempt 1 exited 75  "record 42 still points to inbox/dawn.ppm, retry cannot find it"
+      record "42" points to missing file "inbox/dawn.ppm"
+      record "42" points to "inbox/dawn.ppm", expected "library/42.ppm"
+      orphan file "library/42.ppm"
+Cases tested 1  |  failed 1
+```
+
 Each checkpoint waits for the runner to respond. The runner sends SIGKILL to its own worker group at the chosen point, waits for the process to exit and checks SQLite integrity and foreign keys. It checks every mapped file and compares SHA-256 digests by record ID. It also reports unreferenced files.
 
 The worker timeout defaults to five seconds. Use `--attempts` to set the maximum number of recovery starts. Exit code 75 from recovery requests another attempt. Splitwrite exits 0 on success, 1 on a consistency or recovery failure and 2 on a setup or execution error.
+
+For CI, pass `--json` before the worker separator `--` to get one JSON object on stdout. Reports have `version: 1`, a `control` snapshot, a `cases` array and a `failed` count. Use `cases[].id` to replay a failure. Check `cases[].issues` for data differences and `cases[].attempts` for worker exit codes and stderr. Invalid options and setup errors return `version` and `error` with exit code 2.
 
 A crash may leave the database temporarily unreadable. The JSON observation then contains an `inspection_error`. Recovery still gets a chance to rebuild the database. A state that remains unreadable after recovery fails the case. An unreadable control or unsupported file type stops the run with exit code 2.
 

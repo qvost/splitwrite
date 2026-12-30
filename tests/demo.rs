@@ -103,3 +103,34 @@ fn interrupting_recovery_preserves_the_completed_photo_import() {
         assert!(report(&["replay", target, "--fixed"], 2)["error"].is_string());
     }
 }
+
+#[test]
+fn json_errors_cover_bad_options_but_ignore_worker_arguments() {
+    for args in [
+        &["run", "--attempts", "0"][..],
+        &["demo", "--timeout-ms", "60001"],
+        &["demo", "--unknown"],
+        &["run"],
+    ] {
+        let error = report(args, 2);
+        assert_eq!(error["version"], 1);
+        assert!(error["error"].as_str().unwrap().contains("error:"));
+    }
+    for json_before_separator in [false, true] {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_splitwrite"));
+        cmd.args(["run", "--attempts", "0"]);
+        if json_before_separator {
+            cmd.arg("--json");
+        }
+        let output = cmd.args(["--", "./worker", "--json"]).output().unwrap();
+        assert_eq!(output.status.code(), Some(2));
+        if json_before_separator {
+            assert!(output.stderr.is_empty());
+            let error: Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert!(error["error"].as_str().unwrap().contains("--attempts"));
+        } else {
+            assert!(output.stdout.is_empty());
+            assert!(String::from_utf8_lossy(&output.stderr).contains("--attempts"));
+        }
+    }
+}

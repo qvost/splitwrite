@@ -9,6 +9,7 @@ mod fixture;
 mod process;
 mod runner;
 
+use std::io::{self, Write};
 use std::sync::{Arc, atomic::AtomicBool};
 use std::time::Duration;
 use std::{ffi::OsString, path::PathBuf, process::ExitCode};
@@ -45,7 +46,7 @@ enum Action {
         #[arg(last = true, required = true, num_args = 1..)]
         worker: Vec<OsString>,
     },
-    /// Run the control and reproduce one interruption by its one-based index
+    /// Reproduce an interruption by index or restart recovery from a saved case
     Replay {
         /// Work checkpoint W or work and recovery checkpoints W.R
         #[arg(required_unless_present = "from")]
@@ -168,6 +169,27 @@ fn execute(action: Action) -> Result<runner::Report> {
     }
 }
 
+fn print_error(json: bool, message: &str) -> ExitCode {
+    if json {
+        let error = serde_json::json!({"version": 1, "error": message});
+        let _ = writeln!(io::stdout().lock(), "{error}");
+    } else {
+        let _ = writeln!(io::stderr().lock(), "splitwrite: {message}");
+    }
+    ExitCode::from(2)
+}
+
+fn print_report(report: &runner::Report, json: bool) -> io::Result<()> {
+    let mut out = io::BufWriter::new(io::stdout().lock());
+    if json {
+        serde_json::to_writer_pretty(&mut out, report)?;
+        writeln!(out)?;
+    } else {
+        report.print(&mut out)?;
+    }
+    out.flush()
+}
+
 fn main() -> ExitCode {
     if std::env::args_os().nth(1).as_deref() == Some("__import".as_ref()) {
         return demo::worker().unwrap_or_else(|error| {
@@ -175,26 +197,28 @@ fn main() -> ExitCode {
             ExitCode::from(2)
         });
     }
-    let cli = Cli::parse();
-    match execute(cli.command) {
-        Ok(report) => {
-            if cli.json {
-                println!("{}", serde_json::to_string_pretty(&report).unwrap());
-            } else {
-                report.print();
-            }
-            ExitCode::from(u8::from(report.failed() != 0))
-        }
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
         Err(error) => {
-            if cli.json {
-                println!(
-                    "{}",
-                    serde_json::json!({"version": 1, "error": format!("{error:#}")})
-                );
-            } else {
-                eprintln!("splitwrite: {error:#}");
+            // Parsing failed, so only check for our own flag before the worker command.
+            let json = std::env::args_os()
+                .skip(1)
+                .take_while(|arg| arg != "--")
+                .any(|arg| arg == "--json");
+            if json && error.use_stderr() {
+                return print_error(true, error.to_string().trim());
             }
-            ExitCode::from(2)
+            error.exit();
         }
+    };
+    let report = match execute(cli.command) {
+        Ok(report) => report,
+        Err(error) => return print_error(cli.json, &format!("{error:#}")),
+    };
+    if let Err(error) = print_report(&report, cli.json)
+        && error.kind() != io::ErrorKind::BrokenPipe
+    {
+        return print_error(false, &format!("writing report: {error}"));
     }
+    ExitCode::from(u8::from(report.failed() != 0))
 }
