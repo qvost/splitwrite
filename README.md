@@ -65,6 +65,23 @@ Names can repeat. Use 1 to 80 ASCII letters, digits, underscores, periods, colon
 
 `--query` defaults to `SELECT id, path FROM records`. Supply one read-only SELECT that returns a unique integer or text ID and a relative UTF-8 path under `files/`. An integer ID and its decimal string name the same record. Use forward slashes and omit `.` and `..` components. Multiple records may share one file. Splitwrite compares only the selected columns and file bytes. Keep temporary files outside `files/` unless you want to flag them as orphans.
 
+## Save a failing case
+
+You can try a recovery fix against the exact files left by a crash. These commands need Python 3 and the example in this checkout.
+
+```sh
+splitwrite replay 1.2 --seed 77 --save-failure splitwrite-failures \
+  --query 'SELECT number, document FROM invoices' -- ./examples/receipt.py --broken
+splitwrite replay --from splitwrite-failures -- ./examples/receipt.py --broken
+splitwrite replay --from splitwrite-failures -- ./examples/receipt.py
+```
+
+The first two commands fail because the receipt says `Paid` twice. The last command starts the fixed worker on the same interrupted bytes and passes.
+
+`--save-failure DIR` writes only the first failed case, refuses to replace an existing path and creates nothing on success. The directory contains `input/` from the last injected crash, `recovered/` after the final attempt, `case.json` with the original findings and `manifest.json` with the reference state, input digests, query, seed and retry budget. The input includes SQLite sidecars. Inspect a copy if you want to open the database.
+
+`replay --from DIR` verifies the input digests and starts only `recover` on a new private copy. It uses the saved control. For an external fixture you must supply a worker explicitly. Splitwrite saves no command to execute. Only load archives you trust. Archives and JSON can contain file names, fixture data and worker diagnostics. Review them before sharing.
+
 ## Isolation and limits
 
 **Only run fixtures you trust.** The worker runs as you, with access to your machine and network. Do not point it at real files, services or databases. Use a disposable VM or container for stronger isolation. Splitwrite never takes a PID or an existing application database as a test target.

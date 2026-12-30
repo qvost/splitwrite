@@ -1,7 +1,10 @@
+mod archive;
+pub use archive::Saved;
+
 use std::path::Path;
 
 use anyhow::{Context, Result, ensure};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::{
     Options,
@@ -45,6 +48,8 @@ pub struct Report {
     checkpoints: Vec<String>,
     cases: Vec<Case>,
     failed: usize,
+    saved_case: Option<String>,
+    replayed_from_disk: bool,
 }
 
 #[derive(Serialize)]
@@ -60,7 +65,7 @@ struct Case {
     passed: bool,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct RecoveryCrash {
     index: usize,
     attempt: usize,
@@ -68,7 +73,7 @@ struct RecoveryCrash {
     after_crash: Observation,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 struct Attempt {
     exit: i32,
     stderr: String,
@@ -82,7 +87,30 @@ struct Campaign<'a> {
     remaining_bytes: usize,
 }
 
-impl Campaign<'_> {
+impl<'a> Campaign<'a> {
+    fn new(
+        worker: &'a Worker,
+        options: &'a Options,
+        control: Snapshot,
+        checkpoints: Vec<String>,
+    ) -> Self {
+        Self {
+            worker,
+            options,
+            remaining_bytes: MAX_REPORT,
+            report: Report {
+                seed: worker.seed,
+                version: 1,
+                control,
+                checkpoints,
+                cases: vec![],
+                failed: 0,
+                saved_case: None,
+                replayed_from_disk: false,
+            },
+        }
+    }
+
     fn restart(&self, root: &Path) -> Result<Vec<Attempt>> {
         let mut attempts = vec![];
         for _ in 0..self.options.attempts {
@@ -103,6 +131,7 @@ impl Campaign<'_> {
     fn record(
         &mut self,
         root: &Path,
+        input: Option<&Path>,
         index: usize,
         after_crash: &Observation,
         recovery_crash: Option<RecoveryCrash>,
@@ -134,6 +163,18 @@ impl Campaign<'_> {
             .remaining_bytes
             .checked_sub(serde_json::to_vec(&case)?.len())
             .context("case reports exceed 64 MiB, use a smaller fixture")?;
+        if !passed
+            && self.report.saved_case.is_none()
+            && let Some(path) = &self.options.save_failure
+        {
+            self.save(
+                path,
+                &case,
+                input.context("missing interrupted input")?,
+                root,
+            )?;
+            self.report.saved_case = Some(case.id.clone());
+        }
         self.report.failed += usize::from(!passed);
         self.report.cases.push(case);
         Ok(())
@@ -152,6 +193,16 @@ impl Campaign<'_> {
         // starts from the same interrupted bytes, including SQLite sidecars.
         let base = fixture::copy(crashed.path())?;
         let trace = self.restart(base.path())?;
+        if recovery.is_none() {
+            self.record(
+                base.path(),
+                Some(crashed.path()),
+                index,
+                &after_crash,
+                None,
+                trace.clone(),
+            )?;
+        }
         if self.options.crash_recovery || recovery.is_some() {
             let mut position = 0;
             for (attempt, step) in trace.iter().enumerate() {
@@ -179,8 +230,22 @@ impl Campaign<'_> {
                         after_crash: observe(root, &self.options.query)
                             .context("inspecting interrupted recovery")?,
                     };
+                    let saved = if self.options.save_failure.is_some()
+                        && self.report.saved_case.is_none()
+                    {
+                        Some(fixture::copy(root)?)
+                    } else {
+                        None
+                    };
                     let restarted = self.restart(root)?;
-                    self.record(root, index, &after_crash, Some(second), restarted)?;
+                    self.record(
+                        root,
+                        saved.as_ref().map(|d| d.path()),
+                        index,
+                        &after_crash,
+                        Some(second),
+                        restarted,
+                    )?;
                     tmp.close()?;
                 }
             }
@@ -190,9 +255,6 @@ impl Campaign<'_> {
                     "recovery has {position} checkpoints, cannot select {r}"
                 );
             }
-        }
-        if recovery.is_none() {
-            self.record(base.path(), index, &after_crash, None, trace)?;
         }
         base.close()?;
         crashed.close()?;
@@ -221,29 +283,13 @@ pub fn run(worker: &Worker, options: &Options, only: Option<Target>) -> Result<R
             checkpoints.len()
         );
     }
-    let mut campaign = Campaign {
-        worker,
-        options,
-        report: Report {
-            seed: worker.seed,
-            version: 1,
-            control,
-            checkpoints,
-            cases: vec![],
-            failed: 0,
-        },
-        remaining_bytes: MAX_REPORT,
-    };
+    let mut campaign = Campaign::new(worker, options, control, checkpoints);
     for index in range.filter(|&i| only.is_none_or(|t| t.work == i)) {
         campaign
             .interrupt(seed.path(), index, only.and_then(|t| t.recovery))
             .with_context(|| format!("interruption {index}"))?;
     }
     seed.close()?;
-    campaign
-        .report
-        .cases
-        .sort_by_key(|c| (c.index, c.recovery_crash.as_ref().map(|r| r.index)));
     Ok(campaign.report)
 }
 
@@ -254,7 +300,12 @@ impl Report {
 
     pub fn print(&self) {
         println!(
-            "Control passed  |  records {}  |  files {}",
+            "{}  |  records {}  |  files {}",
+            if self.replayed_from_disk {
+                "Saved control"
+            } else {
+                "Control passed"
+            },
             self.control.records.len(),
             self.control.files.len()
         );
@@ -288,6 +339,9 @@ impl Report {
                     println!("      {issue}");
                 }
             }
+        }
+        if let Some(id) = &self.saved_case {
+            println!("Saved failure #{id}");
         }
         println!(
             "Cases tested {}  |  failed {}",

@@ -15,6 +15,7 @@ use std::{ffi::OsString, path::PathBuf, process::ExitCode};
 
 use anyhow::{Context, Result, ensure};
 use clap::{Args, Parser, Subcommand, ValueEnum};
+use serde::{Deserialize, Serialize};
 use signal_hook::consts::{SIGINT, SIGTERM};
 
 #[derive(Parser)]
@@ -47,7 +48,11 @@ enum Action {
     /// Run the control and reproduce one interruption by its one-based index
     Replay {
         /// Work checkpoint W or work and recovery checkpoints W.R
-        case: String,
+        #[arg(required_unless_present = "from")]
+        case: Option<String>,
+        /// Restart recovery from a trusted saved failure directory
+        #[arg(long, value_name = "DIR", conflicts_with_all = ["case", "fixed", "journal", "query", "seed", "attempts", "crash_recovery", "save_failure"])]
+        from: Option<PathBuf>,
         #[command(flatten)]
         demo: DemoOptions,
         /// Repeat the original fixture command, or omit it for the demo
@@ -58,13 +63,13 @@ enum Action {
     },
 }
 
-#[derive(Clone, Copy, ValueEnum)]
+#[derive(Clone, Copy, ValueEnum, Serialize, Deserialize)]
 enum Journal {
     Wal,
     Delete,
 }
 
-#[derive(Args)]
+#[derive(Args, Clone, Copy, Serialize, Deserialize)]
 struct DemoOptions {
     /// Persist intent before moving the photo and resume it on restart
     #[arg(long)]
@@ -82,6 +87,9 @@ struct Options {
     /// Reproducible input for fixtures that use SPLITWRITE_SEED
     #[arg(long, default_value = "0")]
     seed: u64,
+    /// Save the first failed case to a new directory
+    #[arg(long, value_name = "DIR")]
+    save_failure: Option<PathBuf>,
     /// Also interrupt recovery at each checkpoint it reaches
     #[arg(long)]
     crash_recovery: bool,
@@ -94,15 +102,23 @@ struct Options {
 }
 
 fn execute(action: Action) -> Result<runner::Report> {
-    let (case, options, demo, worker) = match action {
-        Action::Demo { demo, options } => (None, options, Some(demo), vec![]),
+    let (case, mut options, mut demo, worker, from) = match action {
+        Action::Demo { demo, options } => (None, options, Some(demo), vec![], None),
         Action::Replay {
             case,
+            from,
             demo,
             worker,
             options,
-        } => (Some(case), options, Some(demo), worker),
-        Action::Run { options, worker } => (None, options, None, worker),
+        } => (case, options, Some(demo), worker, from),
+        Action::Run { options, worker } => (None, options, None, worker, None),
+    };
+    let saved = if let Some(path) = from {
+        let (saved, original) = runner::Saved::open(&path, &mut options, !worker.is_empty())?;
+        demo = original;
+        Some(saved)
+    } else {
+        None
     };
     let target = case.as_deref().map(runner::Target::parse).transpose()?;
     ensure!(
@@ -114,6 +130,7 @@ fn execute(action: Action) -> Result<runner::Report> {
             !demo.is_some_and(|d| d.fixed || matches!(d.journal, Journal::Delete)),
             "--fixed and --journal are demo options"
         );
+        demo = None;
         let path = PathBuf::from(program)
             .canonicalize()
             .with_context(|| format!("resolve local worker {program:?}"))?;
@@ -132,12 +149,16 @@ fn execute(action: Action) -> Result<runner::Report> {
     }
     let worker = process::Worker {
         program,
+        demo,
         args,
         seed: options.seed,
         timeout: Duration::from_millis(options.timeout_ms),
         cancelled,
     };
-    runner::run(&worker, &options, target)
+    match saved {
+        Some(case) => case.replay(&worker, &options),
+        None => runner::run(&worker, &options, target),
+    }
 }
 
 fn main() -> ExitCode {

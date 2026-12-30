@@ -19,6 +19,7 @@ pub const MAX_POINTS: usize = 128;
 
 pub struct Worker {
     pub program: PathBuf,
+    pub demo: Option<crate::DemoOptions>,
     pub args: Vec<OsString>,
     pub timeout: Duration,
     pub seed: u64,
