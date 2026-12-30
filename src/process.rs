@@ -154,7 +154,10 @@ impl Worker {
                         .strip_prefix("checkpoint ")
                         .and_then(|v| v.strip_suffix('\n'))
                         .context("expected 'checkpoint NAME' on stdout")?;
-                    ensure!(phase != "init", "init cannot emit checkpoints");
+                    ensure!(
+                        matches!(phase, "work" | "recover"),
+                        "{phase} cannot emit checkpoints"
+                    );
                     ensure!(
                         !name.is_empty()
                             && name.len() <= 80

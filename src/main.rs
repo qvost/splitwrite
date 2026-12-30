@@ -51,7 +51,7 @@ enum Action {
         #[arg(required_unless_present = "from")]
         case: Option<String>,
         /// Restart recovery from a trusted saved failure directory
-        #[arg(long, value_name = "DIR", conflicts_with_all = ["case", "fixed", "journal", "query", "seed", "attempts", "crash_recovery", "save_failure"])]
+        #[arg(long, value_name = "DIR", conflicts_with_all = ["case", "fixed", "journal", "query", "seed", "attempts", "crash_recovery", "save_failure", "worker_check"])]
         from: Option<PathBuf>,
         #[command(flatten)]
         demo: DemoOptions,
@@ -84,6 +84,9 @@ struct Options {
     /// SQL SELECT returning two columns, record ID and path relative to files/
     #[arg(long, default_value = check::DEFAULT_QUERY)]
     query: String,
+    /// Obtain records from a check phase instead of querying SQLite
+    #[arg(long, conflicts_with = "query")]
+    worker_check: bool,
     /// Reproducible input for fixtures that use SPLITWRITE_SEED
     #[arg(long, default_value = "0")]
     seed: u64,
@@ -137,6 +140,10 @@ fn execute(action: Action) -> Result<runner::Report> {
         ensure!(path.is_file(), "expected an executable file");
         (path, args.to_vec())
     } else {
+        ensure!(
+            !options.worker_check,
+            "--worker-check requires an external worker"
+        );
         let demo = demo.context("missing worker path after --")?;
         (
             std::env::current_exe()?,

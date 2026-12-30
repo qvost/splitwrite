@@ -82,6 +82,20 @@ The first two commands fail because the receipt says `Paid` twice. The last comm
 
 `replay --from DIR` verifies the input digests and starts only `recover` on a new private copy. It uses the saved control. For an external fixture you must supply a worker explicitly. Splitwrite saves no command to execute. Only load archives you trust. Archives and JSON can contain file names, fixture data and worker diagnostics. Review them before sharing.
 
+## PostgreSQL and other stores
+
+The [PostgreSQL fixture](examples/postgres.py) publishes a CSV, then records its new location. Run it as a regular user with Python 3 and PostgreSQL server binaries installed. Each invocation of Splitwrite creates its own cluster with `initdb`. The fixture uses `postgres --single` to run each SQL batch and waits for it to exit before announcing a checkpoint. There is no network listener, existing cluster or connection string.
+
+```sh
+pg_bin=$(pg_config --bindir)
+splitwrite run --worker-check --timeout-ms 30000 -- ./examples/postgres.py --pg-bin "$pg_bin" --broken
+splitwrite run --worker-check --timeout-ms 30000 --crash-recovery -- ./examples/postgres.py --pg-bin "$pg_bin"
+```
+
+The broken version loses track of `report-94` after publishing. The fixed version passes six cases. This exercises the application between completed SQL batches. It does not test a live server, concurrent clients or PostgreSQL crash recovery.
+
+For another local store, use `--worker-check` and implement a fourth phase called `check`. The runner hashes `files/`, then calls the worker on the inspection copy. Write a new `splitwrite-records.json` in its working directory. Return a JSON array of string pairs like `[["report-94", "published/quarterly.csv"]]`, at most 8 MiB. Exit 0 when the check succeeds. Keep stdout empty. The runner validates IDs, relative paths and file contents as usual. The SQLite fields are `null`. The worker is responsible for checking its own database.
+
 ## Isolation and limits
 
 **Only run fixtures you trust.** The worker runs as you, with access to your machine and network. Do not point it at real files, services or databases. Use a disposable VM or container for stronger isolation. Splitwrite never takes a PID or an existing application database as a test target.
@@ -92,4 +106,15 @@ The first two commands fail because the receipt says `Paid` twice. The last comm
 
 This tests process crashes at explicit checkpoints. It cannot simulate a power loss or a disk that loses acknowledged writes.
 
-Run the integration tests with `cargo test --locked`. Released under the [MIT license](LICENSE).
+## Development
+
+The tests require Linux, stable Rust, a C compiler and Python 3 with SQLite support. CI also runs the optional PostgreSQL test.
+
+```sh
+cargo fmt --check
+cargo clippy --all-targets --locked -- -D warnings
+cargo test --locked
+SPLITWRITE_PG_BIN="$(pg_config --bindir)" cargo test --locked --test postgres -- --ignored
+```
+
+Released under the [MIT license](LICENSE).

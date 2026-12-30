@@ -6,7 +6,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::fixture;
+use crate::{Options, fixture, process::Worker};
 use anyhow::{Context, Result, ensure};
 use rusqlite::{
     Batch, Connection, OpenFlags,
@@ -20,8 +20,8 @@ use sha2::{Digest, Sha256};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Snapshot {
-    pub sqlite_integrity: String,
-    pub foreign_key_violations: usize,
+    pub sqlite_integrity: Option<String>,
+    pub foreign_key_violations: Option<usize>,
     pub records: BTreeMap<String, String>,
     pub files: BTreeMap<String, String>,
 }
@@ -76,10 +76,13 @@ pub enum Observation {
 }
 
 impl Observation {
-    pub fn integrity(&self) -> &str {
+    pub fn status(&self) -> String {
         match self {
-            Self::Readable(state) => &state.sqlite_integrity,
-            Self::Unavailable { .. } => "unavailable",
+            Self::Readable(state) => match &state.sqlite_integrity {
+                Some(value) => format!("SQLite integrity {value}"),
+                None => "worker check completed".into(),
+            },
+            Self::Unavailable { .. } => "inspection unavailable".into(),
         }
     }
 
@@ -93,9 +96,9 @@ impl Observation {
     }
 }
 
-pub fn observe(source: &Path, sql: &str) -> Result<Observation> {
+pub fn observe(source: &Path, worker: &Worker, options: &Options) -> Result<Observation> {
     let copy = fixture::copy(source)?;
-    let result = match inspect(copy.path(), sql) {
+    let result = match inspect(copy.path(), worker, options) {
         Ok(state) => Observation::Readable(state),
         Err(error) => Observation::Unavailable {
             inspection_error: format!("{error:#}")
@@ -106,14 +109,66 @@ pub fn observe(source: &Path, sql: &str) -> Result<Observation> {
     Ok(result)
 }
 
-pub fn snapshot(source: &Path, sql: &str) -> Result<Snapshot> {
-    let copy = fixture::copy(source)?;
-    let snapshot = inspect(copy.path(), sql)?;
-    copy.close()?;
-    Ok(snapshot)
+fn insert_record(records: &mut BTreeMap<String, String>, id: String, path: String) -> Result<()> {
+    ensure!(
+        !id.is_empty() && id.len() <= 256,
+        "expected a nonempty ID of at most 256 bytes"
+    );
+    ensure!(
+        path.len() <= 4096
+            && path.split('/').all(|s| !matches!(s, "" | "." | ".."))
+            && !path.contains('\0'),
+        "invalid relative path for record {id:?}"
+    );
+    ensure!(records.len() < 1024, "too many records");
+    ensure!(
+        records.insert(id.clone(), path).is_none(),
+        "duplicate record {id:?}"
+    );
+    Ok(())
 }
 
-fn inspect(root: &Path, sql: &str) -> Result<Snapshot> {
+fn inspect(root: &Path, worker: &Worker, options: &Options) -> Result<Snapshot> {
+    // Hash first, before even a custom check can touch the disposable copy.
+    let mut files = BTreeMap::new();
+    let base = root.join("files");
+    for path in fixture::files(&base)? {
+        let mut file = File::open(&path)?;
+        let mut hasher = Sha256::new();
+        io::copy(&mut file, &mut hasher)?;
+        let relative = path
+            .strip_prefix(&base)?
+            .to_str()
+            .context("non-UTF-8 filename")?;
+        files.insert(relative.to_owned(), format!("{:x}", hasher.finalize()));
+    }
+    if options.worker_check {
+        let output = root.join("splitwrite-records.json");
+        ensure!(
+            !output.try_exists()?,
+            "splitwrite-records.json is reserved for the check phase"
+        );
+        worker.start(root, "check", None)?;
+        let meta = std::fs::symlink_metadata(&output)
+            .context("check must write splitwrite-records.json")?;
+        ensure!(
+            meta.is_file() && meta.len() <= 8 << 20,
+            "invalid check output, expected a regular file up to 8 MiB"
+        );
+        let rows: Vec<(String, String)> = serde_json::from_reader(File::open(output)?)
+            .context("check must return a JSON array of [id, path] string pairs")?;
+        let mut records = BTreeMap::new();
+        for (id, path) in rows {
+            insert_record(&mut records, id, path)?;
+        }
+        return Ok(Snapshot {
+            sqlite_integrity: None,
+            foreign_key_violations: None,
+            records,
+            files,
+        });
+    }
+    let sql = &options.query;
     let db =
         Connection::open_with_flags(root.join("state.sqlite"), OpenFlags::SQLITE_OPEN_READ_WRITE)?;
     db.busy_timeout(Duration::from_millis(250))?;
@@ -151,37 +206,11 @@ fn inspect(root: &Path, sql: &str) -> Result<Snapshot> {
             value => value.as_str()?.to_owned(),
         };
         let path: String = row.get(1)?;
-        ensure!(
-            !id.is_empty() && id.len() <= 256,
-            "expected a nonempty ID of at most 256 bytes"
-        );
-        ensure!(
-            path.len() <= 4096
-                && path.split('/').all(|s| !matches!(s, "" | "." | ".."))
-                && !path.contains('\0'),
-            "invalid relative path for record {id:?}"
-        );
-        ensure!(records.len() < 1024, "too many records");
-        ensure!(
-            records.insert(id.clone(), path).is_none(),
-            "duplicate record {id:?}"
-        );
-    }
-    let mut files = BTreeMap::new();
-    let base = root.join("files");
-    for path in fixture::files(&base)? {
-        let mut file = File::open(&path)?;
-        let mut hasher = Sha256::new();
-        io::copy(&mut file, &mut hasher)?;
-        let relative = path
-            .strip_prefix(&base)?
-            .to_str()
-            .context("non-UTF-8 filename")?;
-        files.insert(relative.to_owned(), format!("{:x}", hasher.finalize()));
+        insert_record(&mut records, id, path)?;
     }
     Ok(Snapshot {
-        sqlite_integrity,
-        foreign_key_violations,
+        sqlite_integrity: Some(sqlite_integrity),
+        foreign_key_violations: Some(foreign_key_violations),
         records,
         files,
     })
@@ -190,15 +219,17 @@ fn inspect(root: &Path, sql: &str) -> Result<Snapshot> {
 impl Snapshot {
     pub fn issues(&self, control: Option<&Self>) -> Vec<Issue> {
         let mut issues = vec![];
-        if self.sqlite_integrity != "ok" {
+        if let Some(message) = &self.sqlite_integrity
+            && message != "ok"
+        {
             issues.push(Issue::Integrity {
-                message: self.sqlite_integrity.clone(),
+                message: message.clone(),
             });
         }
-        if self.foreign_key_violations != 0 {
-            issues.push(Issue::ForeignKeys {
-                count: self.foreign_key_violations,
-            });
+        if let Some(count) = self.foreign_key_violations
+            && count != 0
+        {
+            issues.push(Issue::ForeignKeys { count });
         }
         let mut orphans: BTreeSet<_> = self.files.keys().collect();
         for (id, path) in &self.records {

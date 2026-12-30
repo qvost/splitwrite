@@ -18,3 +18,8 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --all-targets --locked -- -D warnings
       - run: cargo test --locked
+      - name: Test the disposable PostgreSQL fixture
+        run: |
+          export SPLITWRITE_PG_BIN="$(pg_config --bindir)"
+          test -x "$SPLITWRITE_PG_BIN/initdb"
+          cargo test --locked --test postgres -- --ignored

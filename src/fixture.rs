@@ -1,7 +1,7 @@
 use anyhow::{Context, Result, ensure};
 use std::{
     fs,
-    os::unix::fs::{MetadataExt, PermissionsExt},
+    os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
 };
 use tempfile::TempDir;
@@ -53,7 +53,7 @@ fn visit(dir: &Path, dest: &Path, budget: &mut Budget, depth: usize) -> Result<(
         let target = dest.join(name);
         let meta = fs::symlink_metadata(&src)?;
         if meta.is_dir() {
-            fs::create_dir(&target)?;
+            fs::DirBuilder::new().mode(0o700).create(&target)?;
             visit(&src, &target, budget, depth + 1)?;
         } else {
             ensure!(

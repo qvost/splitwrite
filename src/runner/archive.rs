@@ -24,6 +24,8 @@ struct Manifest {
     seed: u64,
     demo: Option<DemoOptions>,
     query: String,
+    #[serde(default)]
+    worker_check: bool,
     attempts: u8,
     checkpoints: Vec<String>,
     control: Snapshot,
@@ -89,6 +91,7 @@ impl Campaign<'_> {
             seed: self.worker.seed,
             demo: self.worker.demo,
             query: self.options.query.clone(),
+            worker_check: self.options.worker_check,
             attempts: self.options.attempts,
             checkpoints: self.report.checkpoints.clone(),
             control: self.report.control.clone(),
@@ -150,6 +153,7 @@ impl Saved {
             inventory(input.path())? == manifest.input_sha256,
             "saved input has changed"
         );
+        options.worker_check = manifest.worker_check;
         options.seed = manifest.seed;
         options.query.clone_from(&manifest.query);
         options.attempts = manifest.attempts;

@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     Options,
-    check::{Issue, Observation, Snapshot, observe, snapshot},
+    check::{Issue, Observation, Snapshot, observe},
     fixture,
     process::Worker,
 };
@@ -141,7 +141,8 @@ impl<'a> Campaign<'a> {
             self.report.cases.len() < MAX_CASES,
             "over {MAX_CASES} cases, select a single case with replay W.R"
         );
-        let recovered = observe(root, &self.options.query).context("inspecting recovered state")?;
+        let recovered =
+            observe(root, self.worker, self.options).context("inspecting recovered state")?;
         let issues = recovered.compare(&self.report.control);
         let passed = issues.is_empty() && attempts.last().is_some_and(|a| a.exit == 0);
         let id = match &recovery_crash {
@@ -187,8 +188,8 @@ impl<'a> Campaign<'a> {
             "work",
             Some(&self.report.checkpoints[..index]),
         )?;
-        let after_crash =
-            observe(crashed.path(), &self.options.query).context("inspecting interrupted state")?;
+        let after_crash = observe(crashed.path(), self.worker, self.options)
+            .context("inspecting interrupted state")?;
         // Discover the recovery trace on a separate copy. Every nested case
         // starts from the same interrupted bytes, including SQLite sidecars.
         let base = fixture::copy(crashed.path())?;
@@ -227,7 +228,7 @@ impl<'a> Campaign<'a> {
                         index: position,
                         attempt: attempt + 1,
                         checkpoint: name.clone(),
-                        after_crash: observe(root, &self.options.query)
+                        after_crash: observe(root, self.worker, self.options)
                             .context("inspecting interrupted recovery")?,
                     };
                     let saved = if self.options.save_failure.is_some()
@@ -268,7 +269,12 @@ pub fn run(worker: &Worker, options: &Options, only: Option<Target>) -> Result<R
     let tmp = fixture::copy(seed.path())?;
     let checkpoints = worker.start(tmp.path(), "work", None)?.points;
     ensure!(!checkpoints.is_empty(), "control emitted no checkpoints");
-    let control = snapshot(tmp.path(), &options.query).context("inspecting control")?;
+    let control = match observe(tmp.path(), worker, options).context("inspecting control")? {
+        Observation::Readable(state) => state,
+        Observation::Unavailable { inspection_error } => {
+            anyhow::bail!("inspecting control: {inspection_error}")
+        }
+    };
     tmp.close()?;
     let issues = control.issues(None);
     ensure!(
@@ -317,11 +323,11 @@ impl Report {
                 .map(|r| format!(", then {} during recovery", r.checkpoint))
                 .unwrap_or_default();
             println!(
-                "{result}  #{} after {}{}  |  SQLite integrity {}  |  recovery attempts {}",
+                "{result}  #{} after {}{}  |  {}  |  recovery attempts {}",
                 case.id,
                 case.checkpoint,
                 recovery,
-                case.after_crash.integrity(),
+                case.after_crash.status(),
                 case.attempts.len()
             );
             if !case.passed {

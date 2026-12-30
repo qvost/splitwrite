@@ -223,3 +223,44 @@ fn lets_recovery_rebuild_a_missing_database_and_reports_a_failed_rebuild() {
     let missing = fixture("lost", &["run"], 1);
     assert_eq!(missing["cases"][0]["issues"][0]["kind"], "unreadable");
 }
+
+#[test]
+fn worker_checks_run_on_copies_and_require_a_fresh_valid_mapping() {
+    let args = ["run", "--worker-check"];
+    let script = r#"
+import json, sys
+from pathlib import Path
+mode, phase = sys.argv[1:]
+output = Path('splitwrite-records.json')
+data = Path('files/source')
+if phase == 'init':
+    data.parent.mkdir()
+    data.write_text('original')
+    if mode == 'stale': output.write_text('[]')
+elif phase == 'work':
+    print('checkpoint flushed', flush=True)
+    assert input() == 'continue'
+elif phase == 'recover':
+    assert not output.exists() and data.read_text() == 'original'
+elif phase == 'check':
+    rows = [['id', 'source']]
+    if mode == 'duplicate': rows += rows
+    if mode == 'missing': raise SystemExit(0)
+    data.unlink()
+    output.write_text(json.dumps(rows))
+"#;
+    for (mode, exit) in [("valid", 0), ("stale", 2), ("missing", 2), ("duplicate", 2)] {
+        let report = run(&args, &["/usr/bin/python3", "-c", script, mode], exit);
+        if exit == 0 {
+            assert_eq!(report["control"]["records"], json!({"id":"source"}));
+            assert_eq!(report["cases"][0]["recovered"], report["control"]);
+        } else {
+            assert!(
+                report["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("inspecting control")
+            );
+        }
+    }
+}
