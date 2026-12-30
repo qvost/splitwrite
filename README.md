@@ -22,6 +22,44 @@ Each checkpoint waits for the runner to respond. The runner sends SIGKILL to its
 
 The worker timeout defaults to five seconds. Use `--attempts` to set the maximum number of recovery starts. Exit code 75 from recovery requests another attempt. Splitwrite exits 0 on success, 1 on a consistency or recovery failure and 2 on a setup or execution error.
 
+## Test your own importer
+
+Use a trusted executable that generates disposable data. The [Python fixture](examples/receipt.py) marks a receipt as paid. In broken mode, retrying the replacement adds the same stamp twice. Every path still exists, so the file digest catches the bug.
+
+```sh
+query='SELECT number, document FROM invoices'
+splitwrite run --query "$query" --seed 77 -- ./examples/receipt.py --broken
+splitwrite replay 2 --query "$query" --seed 77 -- ./examples/receipt.py --broken
+splitwrite run --query "$query" --seed 77 -- ./examples/receipt.py
+```
+
+Splitwrite resolves the executable path before changing directories. It passes your arguments unchanged, then appends one phase name.
+
+1. `init` runs once in an empty directory. Generate a SQLite database named `state.sqlite` and a `files/` directory. Close all writers before returning. Splitwrite copies that same starting state into every case.
+2. `work` performs the operation. An uninterrupted run must finish successfully, with at least one checkpoint, valid SQLite integrity and foreign keys, and every file under `files/` referenced. Subsequent runs must reach the same sequence of checkpoint names up to the selected interruption.
+3. `recover` runs in the crashed worker's directory. Exit 0 when done, 75 to request another start, or another nonzero code to fail the case. The final result must match the uninterrupted control. Inspection opens a separate copy of the database with its journal, so SQLite recovery during inspection leaves the worker's state alone.
+
+For each checkpoint in `work` or `recover`, write `checkpoint NAME` and a newline to stdout, flush and wait for `continue` and a newline on stdin. Exit if the pipe closes. Send logs to stderr. For example, in Python 3,
+
+```python
+def checkpoint(name):
+    print(f"checkpoint {name}", flush=True)
+    if sys.stdin.readline() != "continue\n":
+        raise SystemExit("lost contact with splitwrite")
+```
+
+Names can repeat. Use 1 to 80 ASCII letters, digits, underscores, periods, colons or hyphens. The runner numbers checkpoints by position starting at 1. This requires one sequential writer that waits at each boundary.
+
+`--query` defaults to `SELECT id, path FROM records`. Supply one read-only SELECT that returns a unique integer or text ID and a relative UTF-8 path under `files/`. An integer ID and its decimal string name the same record. Use forward slashes and omit `.` and `..` components. Multiple records may share one file. Splitwrite compares only the selected columns and file bytes. Keep temporary files outside `files/` unless you want to flag them as orphans.
+
+## Isolation and limits
+
+**Only run fixtures you trust.** The worker runs as you, with access to your machine and network. Do not point it at real files, services or databases. Use a disposable VM or container for stronger isolation. Splitwrite never takes a PID or an existing application database as a test target.
+
+- Workers start in private temporary directories with a cleared environment. `HOME`, `TMPDIR` and `SPLITWRITE_ROOT` point at the case directory. `PATH` is `/usr/bin:/bin`. `SPLITWRITE_SEED` is the decimal value of `--seed`, which defaults to 0. Resolve any helper script paths yourself before passing them as arguments.
+- Keep the fixture to 64 MiB, 2,048 directory entries and 32 directory levels. Use ordinary UTF-8 files without links. The checker accepts up to 1,024 records. Each invocation permits 128 checkpoints and 64 KiB of stderr. These checks bound inspection, not the worker's disk use or memory.
+- Keep children in the worker process group and wait for them. Splitwrite kills the group on interruption, timeout, protocol error or worker exit. It cleans up temporary directories on normal return, error, SIGINT and SIGTERM. A hard kill of the runner can leave files or processes behind. Detached processes are unsupported.
+
 This tests process crashes at explicit checkpoints. It cannot simulate a power loss or a disk that loses acknowledged writes.
 
 Run the integration tests with `cargo test --locked`. Released under the [MIT license](LICENSE).

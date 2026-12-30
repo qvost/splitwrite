@@ -5,14 +5,15 @@ compile_error!("splitwrite requires Linux");
 
 mod check;
 mod demo;
+mod fixture;
 mod process;
 mod runner;
 
-use std::process::ExitCode;
 use std::sync::{Arc, atomic::AtomicBool};
 use std::time::Duration;
+use std::{ffi::OsString, path::PathBuf, process::ExitCode};
 
-use anyhow::Result;
+use anyhow::{Context, Result, ensure};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use signal_hook::consts::{SIGINT, SIGTERM};
 
@@ -29,10 +30,28 @@ struct Cli {
 #[derive(Subcommand)]
 enum Action {
     /// Interrupt a SQLite photo importer in fresh temporary directories
-    Demo(Options),
+    Demo {
+        #[command(flatten)]
+        demo: DemoOptions,
+        #[command(flatten)]
+        options: Options,
+    },
+    /// Run a trusted fixture that only uses disposable test data
+    Run {
+        #[command(flatten)]
+        options: Options,
+        /// Local executable path followed by optional arguments
+        #[arg(last = true, required = true, num_args = 1..)]
+        worker: Vec<OsString>,
+    },
     /// Run the control and reproduce one interruption by its one-based index
     Replay {
         case: usize,
+        #[command(flatten)]
+        demo: DemoOptions,
+        /// Repeat the original fixture command, or omit it for the demo
+        #[arg(last = true, num_args = 1..)]
+        worker: Vec<OsString>,
         #[command(flatten)]
         options: Options,
     },
@@ -45,13 +64,23 @@ enum Journal {
 }
 
 #[derive(Args)]
-struct Options {
+struct DemoOptions {
     /// Persist intent before moving the photo and resume it on restart
     #[arg(long)]
     fixed: bool,
     /// SQLite journal mode for the demo
     #[arg(long, value_enum, default_value = "wal")]
     journal: Journal,
+}
+
+#[derive(Args)]
+struct Options {
+    /// SQL SELECT returning two columns, record ID and path relative to files/
+    #[arg(long, default_value = check::DEFAULT_QUERY)]
+    query: String,
+    /// Reproducible input for fixtures that use SPLITWRITE_SEED
+    #[arg(long, default_value = "0")]
+    seed: u64,
     /// Maximum recovery starts after a crash, including retries on exit 75
     #[arg(long, default_value = "2", value_parser = clap::value_parser!(u8).range(1..=8))]
     attempts: u8,
@@ -61,21 +90,45 @@ struct Options {
 }
 
 fn execute(action: Action) -> Result<runner::Report> {
-    let (case, options) = match action {
-        Action::Demo(options) => (None, options),
-        Action::Replay { case, options } => (Some(case), options),
+    let (case, options, demo, worker) = match action {
+        Action::Demo { demo, options } => (None, options, Some(demo), vec![]),
+        Action::Replay {
+            case,
+            demo,
+            worker,
+            options,
+        } => (Some(case), options, Some(demo), worker),
+        Action::Run { options, worker } => (None, options, None, worker),
+    };
+    let (program, args) = if let Some((program, args)) = worker.split_first() {
+        ensure!(
+            !demo.is_some_and(|d| d.fixed || matches!(d.journal, Journal::Delete)),
+            "--fixed and --journal are demo options"
+        );
+        let path = PathBuf::from(program)
+            .canonicalize()
+            .with_context(|| format!("resolve local worker {program:?}"))?;
+        ensure!(path.is_file(), "expected an executable file");
+        (path, args.to_vec())
+    } else {
+        let demo = demo.context("missing worker path after --")?;
+        (
+            std::env::current_exe()?,
+            demo::arguments(demo.fixed, demo.journal),
+        )
     };
     let cancelled = Arc::new(AtomicBool::new(false));
     for signal in [SIGINT, SIGTERM] {
         signal_hook::flag::register(signal, cancelled.clone())?;
     }
     let worker = process::Worker {
-        program: std::env::current_exe()?,
-        args: demo::arguments(options.fixed, options.journal),
+        program,
+        args,
+        seed: options.seed,
         timeout: Duration::from_millis(options.timeout_ms),
         cancelled,
     };
-    runner::run(&worker, options.attempts, case)
+    runner::run(&worker, &options.query, options.attempts, case)
 }
 
 fn main() -> ExitCode {

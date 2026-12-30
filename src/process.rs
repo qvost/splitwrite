@@ -21,6 +21,7 @@ pub struct Worker {
     pub program: PathBuf,
     pub args: Vec<OsString>,
     pub timeout: Duration,
+    pub seed: u64,
     pub cancelled: Arc<AtomicBool>,
 }
 
@@ -79,6 +80,7 @@ impl Worker {
             .env("HOME", root)
             .env("TMPDIR", root)
             .env("SPLITWRITE_ROOT", root)
+            .env("SPLITWRITE_SEED", self.seed.to_string())
             .process_group(0)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
