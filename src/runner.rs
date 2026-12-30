@@ -5,7 +5,7 @@ use serde::Serialize;
 
 use crate::{
     Options,
-    check::{Issue, Snapshot, snapshot},
+    check::{Issue, Observation, Snapshot, observe, snapshot},
     fixture,
     process::Worker,
 };
@@ -52,10 +52,10 @@ struct Case {
     id: String,
     index: usize,
     checkpoint: String,
-    after_crash: Snapshot,
+    after_crash: Observation,
     recovery_crash: Option<RecoveryCrash>,
     attempts: Vec<Attempt>,
-    recovered: Snapshot,
+    recovered: Observation,
     issues: Vec<Issue>,
     passed: bool,
 }
@@ -65,7 +65,7 @@ struct RecoveryCrash {
     index: usize,
     attempt: usize,
     checkpoint: String,
-    after_crash: Snapshot,
+    after_crash: Observation,
 }
 
 #[derive(Serialize)]
@@ -104,7 +104,7 @@ impl Campaign<'_> {
         &mut self,
         root: &Path,
         index: usize,
-        after_crash: &Snapshot,
+        after_crash: &Observation,
         recovery_crash: Option<RecoveryCrash>,
         attempts: Vec<Attempt>,
     ) -> Result<()> {
@@ -112,9 +112,8 @@ impl Campaign<'_> {
             self.report.cases.len() < MAX_CASES,
             "over {MAX_CASES} cases, select a single case with replay W.R"
         );
-        let recovered =
-            snapshot(root, &self.options.query).context("inspecting recovered state")?;
-        let issues = recovered.issues(Some(&self.report.control));
+        let recovered = observe(root, &self.options.query).context("inspecting recovered state")?;
+        let issues = recovered.compare(&self.report.control);
         let passed = issues.is_empty() && attempts.last().is_some_and(|a| a.exit == 0);
         let id = match &recovery_crash {
             Some(r) => format!("{index}.{}", r.index),
@@ -147,8 +146,8 @@ impl Campaign<'_> {
             "work",
             Some(&self.report.checkpoints[..index]),
         )?;
-        let after_crash = snapshot(crashed.path(), &self.options.query)
-            .context("inspecting interrupted state")?;
+        let after_crash =
+            observe(crashed.path(), &self.options.query).context("inspecting interrupted state")?;
         // Discover the recovery trace on a separate copy. Every nested case
         // starts from the same interrupted bytes, including SQLite sidecars.
         let base = fixture::copy(crashed.path())?;
@@ -177,7 +176,7 @@ impl Campaign<'_> {
                         index: position,
                         attempt: attempt + 1,
                         checkpoint: name.clone(),
-                        after_crash: snapshot(root, &self.options.query)
+                        after_crash: observe(root, &self.options.query)
                             .context("inspecting interrupted recovery")?,
                     };
                     let restarted = self.restart(root)?;
@@ -271,7 +270,7 @@ impl Report {
                 case.id,
                 case.checkpoint,
                 recovery,
-                case.after_crash.sqlite_integrity,
+                case.after_crash.integrity(),
                 case.attempts.len()
             );
             if !case.passed {

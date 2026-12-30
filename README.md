@@ -22,6 +22,8 @@ Each checkpoint waits for the runner to respond. The runner sends SIGKILL to its
 
 The worker timeout defaults to five seconds. Use `--attempts` to set the maximum number of recovery starts. Exit code 75 from recovery requests another attempt. Splitwrite exits 0 on success, 1 on a consistency or recovery failure and 2 on a setup or execution error.
 
+A crash may leave the database temporarily unreadable. The JSON observation then contains an `inspection_error`. Recovery still gets a chance to rebuild the database. A state that remains unreadable after recovery fails the case. An unreadable control or unsupported file type stops the run with exit code 2.
+
 ## Interrupt recovery
 
 ```sh

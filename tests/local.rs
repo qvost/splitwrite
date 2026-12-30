@@ -67,12 +67,23 @@ if phase == 'init':
         with open('padding', 'w') as f: f.truncate(64 << 20)
     if mode == 'orphan': Path('files/orphan').touch()
 elif phase == 'work':
+    if mode in ('lost', 'repair'):
+        db.close()
+        Path('state.sqlite').rename('backup')
+        print('checkpoint missing', flush=True)
+        assert input() == 'continue'
+        Path('backup').rename('state.sqlite')
+        raise SystemExit(0)
     db.execute('UPDATE records SET path = ?', ('data',))
     for _ in range(2):
         print('checkpoint written', flush=True)
         assert input() == 'continue'
     db.commit()
 elif phase == 'recover':
+    if mode in ('lost', 'repair'):
+        db.close()
+        if mode == 'repair': Path('backup').replace('state.sqlite')
+        raise SystemExit(0)
     assert Path('state.sqlite-wal').exists(), 'the checker touched the original WAL'
     if mode == 'second':
         Path('files/data').write_text('damaged' if Path('partial').exists() else 'hello')
@@ -202,4 +213,13 @@ fn recovery_indices_include_checkpoints_seen_after_a_retry() {
     assert_eq!(case["recovery_crash"]["attempt"], 2);
     assert_eq!(case["recovery_crash"]["checkpoint"], "restarted");
     assert_eq!(case["attempts"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn lets_recovery_rebuild_a_missing_database_and_reports_a_failed_rebuild() {
+    let repaired = fixture("repair", &["run"], 0);
+    assert!(repaired["cases"][0]["after_crash"]["inspection_error"].is_string());
+    assert_eq!(repaired["cases"][0]["recovered"], repaired["control"]);
+    let missing = fixture("lost", &["run"], 1);
+    assert_eq!(missing["cases"][0]["issues"][0]["kind"], "unreadable");
 }

@@ -15,10 +15,10 @@ use rusqlite::{
     limits::Limit,
     types::ValueRef,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Snapshot {
     pub sqlite_integrity: String,
     pub foreign_key_violations: usize,
@@ -29,6 +29,9 @@ pub struct Snapshot {
 #[derive(Debug, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case", tag = "kind")]
 pub enum Issue {
+    Unreadable {
+        message: String,
+    },
     Integrity {
         message: String,
     },
@@ -65,6 +68,44 @@ pub const DEFAULT_QUERY: &str = "SELECT id, path FROM records";
 
 // Inspect only a private copy. SQLite may roll back a hot journal or checkpoint a WAL
 // on open or close. Neither operation should run before the application's restart.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Observation {
+    Readable(Snapshot),
+    Unavailable { inspection_error: String },
+}
+
+impl Observation {
+    pub fn integrity(&self) -> &str {
+        match self {
+            Self::Readable(state) => &state.sqlite_integrity,
+            Self::Unavailable { .. } => "unavailable",
+        }
+    }
+
+    pub fn compare(&self, control: &Snapshot) -> Vec<Issue> {
+        match self {
+            Self::Readable(state) => state.issues(Some(control)),
+            Self::Unavailable { inspection_error } => vec![Issue::Unreadable {
+                message: inspection_error.clone(),
+            }],
+        }
+    }
+}
+
+pub fn observe(source: &Path, sql: &str) -> Result<Observation> {
+    let copy = fixture::copy(source)?;
+    let result = match inspect(copy.path(), sql) {
+        Ok(state) => Observation::Readable(state),
+        Err(error) => Observation::Unavailable {
+            inspection_error: format!("{error:#}")
+                .replace(&copy.path().to_string_lossy().into_owned(), "<fixture>"),
+        },
+    };
+    copy.close()?;
+    Ok(result)
+}
+
 pub fn snapshot(source: &Path, sql: &str) -> Result<Snapshot> {
     let copy = fixture::copy(source)?;
     let snapshot = inspect(copy.path(), sql)?;
@@ -209,6 +250,7 @@ impl Snapshot {
 impl std::fmt::Display for Issue {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::Unreadable { message } => write!(f, "cannot inspect recovered state {message:?}"),
             Self::Integrity { message } => write!(f, "SQLite integrity check failed {message:?}"),
             Self::ForeignKeys { count } => write!(f, "{count} foreign key violations"),
             Self::MissingFile { id, path } => {
