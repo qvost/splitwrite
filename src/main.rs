@@ -1,0 +1,110 @@
+#![forbid(unsafe_code)]
+
+#[cfg(not(target_os = "linux"))]
+compile_error!("splitwrite requires Linux");
+
+mod check;
+mod demo;
+mod process;
+mod runner;
+
+use std::process::ExitCode;
+use std::sync::{Arc, atomic::AtomicBool};
+use std::time::Duration;
+
+use anyhow::Result;
+use clap::{Args, Parser, Subcommand, ValueEnum};
+use signal_hook::consts::{SIGINT, SIGTERM};
+
+#[derive(Parser)]
+#[command(version, about)]
+struct Cli {
+    #[command(subcommand)]
+    command: Action,
+    /// Write one machine-readable report to stdout
+    #[arg(long, global = true)]
+    json: bool,
+}
+
+#[derive(Subcommand)]
+enum Action {
+    /// Interrupt a SQLite photo importer in fresh temporary directories
+    Demo(Options),
+    /// Run the control and reproduce one interruption by its one-based index
+    Replay {
+        case: usize,
+        #[command(flatten)]
+        options: Options,
+    },
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum Journal {
+    Wal,
+    Delete,
+}
+
+#[derive(Args)]
+struct Options {
+    /// Persist intent before moving the photo and resume it on restart
+    #[arg(long)]
+    fixed: bool,
+    /// SQLite journal mode for the demo
+    #[arg(long, value_enum, default_value = "wal")]
+    journal: Journal,
+    /// Maximum recovery starts after a crash, including retries on exit 75
+    #[arg(long, default_value = "2", value_parser = clap::value_parser!(u8).range(1..=8))]
+    attempts: u8,
+    /// Wall-clock limit for each worker invocation
+    #[arg(long, default_value = "5000", value_parser = clap::value_parser!(u64).range(1..=60000))]
+    timeout_ms: u64,
+}
+
+fn execute(action: Action) -> Result<runner::Report> {
+    let (case, options) = match action {
+        Action::Demo(options) => (None, options),
+        Action::Replay { case, options } => (Some(case), options),
+    };
+    let cancelled = Arc::new(AtomicBool::new(false));
+    for signal in [SIGINT, SIGTERM] {
+        signal_hook::flag::register(signal, cancelled.clone())?;
+    }
+    let worker = process::Worker {
+        program: std::env::current_exe()?,
+        args: demo::arguments(options.fixed, options.journal),
+        timeout: Duration::from_millis(options.timeout_ms),
+        cancelled,
+    };
+    runner::run(&worker, options.attempts, case)
+}
+
+fn main() -> ExitCode {
+    if std::env::args_os().nth(1).as_deref() == Some("__import".as_ref()) {
+        return demo::worker().unwrap_or_else(|error| {
+            eprintln!("{error:#}");
+            ExitCode::from(2)
+        });
+    }
+    let cli = Cli::parse();
+    match execute(cli.command) {
+        Ok(report) => {
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&report).unwrap());
+            } else {
+                report.print();
+            }
+            ExitCode::from(u8::from(report.failed() != 0))
+        }
+        Err(error) => {
+            if cli.json {
+                println!(
+                    "{}",
+                    serde_json::json!({"version": 1, "error": format!("{error:#}")})
+                );
+            } else {
+                eprintln!("splitwrite: {error:#}");
+            }
+            ExitCode::from(2)
+        }
+    }
+}
