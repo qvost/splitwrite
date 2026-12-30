@@ -74,7 +74,16 @@ elif phase == 'work':
     db.commit()
 elif phase == 'recover':
     assert Path('state.sqlite-wal').exists(), 'the checker touched the original WAL'
-    if mode == 'retry' and not Path('once').exists():
+    if mode == 'second':
+        Path('files/data').write_text('damaged' if Path('partial').exists() else 'hello')
+        Path('partial').touch()
+        print('checkpoint repairing', flush=True)
+        assert input() == 'continue'
+        Path('partial').unlink()
+    if mode == 'late':
+        print('checkpoint restarted', flush=True)
+        assert input() == 'continue'
+    if mode in ('retry', 'late') and not Path('once').exists():
         Path('once').touch()
         raise SystemExit(75)
     if mode == 'fatal': raise SystemExit(42)
@@ -169,4 +178,28 @@ fn bounds_hung_and_malformed_workers() {
             "{result}"
         );
     }
+}
+
+#[test]
+fn a_second_crash_can_break_an_otherwise_successful_recovery() {
+    let report = fixture("second", &["run", "--crash-recovery"], 1);
+    let cases = report["cases"].as_array().unwrap();
+    assert_eq!(cases.len(), 4);
+    assert_eq!(report["failed"], 2);
+    assert_eq!(cases[0]["passed"], true);
+    assert_eq!(cases[1]["id"], "1.1");
+    assert_eq!(cases[1]["issues"][0]["kind"], "wrong_content");
+    assert_eq!(
+        cases[1],
+        fixture("second", &["replay", "1.1"], 1)["cases"][0]
+    );
+}
+
+#[test]
+fn recovery_indices_include_checkpoints_seen_after_a_retry() {
+    let report = fixture("late", &["replay", "2.2"], 0);
+    let case = &report["cases"][0];
+    assert_eq!(case["recovery_crash"]["attempt"], 2);
+    assert_eq!(case["recovery_crash"]["checkpoint"], "restarted");
+    assert_eq!(case["attempts"].as_array().unwrap().len(), 1);
 }

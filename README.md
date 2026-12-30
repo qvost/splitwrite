@@ -22,6 +22,17 @@ Each checkpoint waits for the runner to respond. The runner sends SIGKILL to its
 
 The worker timeout defaults to five seconds. Use `--attempts` to set the maximum number of recovery starts. Exit code 75 from recovery requests another attempt. Splitwrite exits 0 on success, 1 on a consistency or recovery failure and 2 on a setup or execution error.
 
+## Interrupt recovery
+
+```sh
+splitwrite demo --fixed --crash-recovery
+splitwrite replay 1.2 --fixed --json
+```
+
+The first command tests four work checkpoints and seven additional cases with a second crash. In `1.2`, the importer dies after recording the intent. Recovery moves the photo, updates the row and dies before committing. A second restart finishes the import.
+
+`--crash-recovery` discovers the recovery checkpoints for each work interruption. Each additional case starts from its own copy of that interrupted state. `W.R` names the work checkpoint and the position in the recovery trace, counting across retries. After the second crash the attempt budget starts over. Splitwrite tests up to two injected crashes per case and stops at 256 cases or 64 MiB of compact case reports.
+
 ## Test your own importer
 
 Use a trusted executable that generates disposable data. The [Python fixture](examples/receipt.py) marks a receipt as paid. In broken mode, retrying the replacement adds the same stamp twice. Every path still exists, so the file digest catches the bug.
@@ -37,7 +48,7 @@ Splitwrite resolves the executable path before changing directories. It passes y
 
 1. `init` runs once in an empty directory. Generate a SQLite database named `state.sqlite` and a `files/` directory. Close all writers before returning. Splitwrite copies that same starting state into every case.
 2. `work` performs the operation. An uninterrupted run must finish successfully, with at least one checkpoint, valid SQLite integrity and foreign keys, and every file under `files/` referenced. Subsequent runs must reach the same sequence of checkpoint names up to the selected interruption.
-3. `recover` runs in the crashed worker's directory. Exit 0 when done, 75 to request another start, or another nonzero code to fail the case. The final result must match the uninterrupted control. Inspection opens a separate copy of the database with its journal, so SQLite recovery during inspection leaves the worker's state alone.
+3. `recover` runs on a fresh copy of the crashed worker's directory. Exit 0 when done, 75 to request another start, or another nonzero code to fail the case. The final result must match the uninterrupted control. Inspection opens a separate copy of the database with its journal, so SQLite recovery during inspection leaves the worker's state alone.
 
 For each checkpoint in `work` or `recover`, write `checkpoint NAME` and a newline to stdout, flush and wait for `continue` and a newline on stdin. Exit if the pipe closes. Send logs to stderr. For example, in Python 3,
 

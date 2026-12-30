@@ -46,7 +46,8 @@ enum Action {
     },
     /// Run the control and reproduce one interruption by its one-based index
     Replay {
-        case: usize,
+        /// Work checkpoint W or work and recovery checkpoints W.R
+        case: String,
         #[command(flatten)]
         demo: DemoOptions,
         /// Repeat the original fixture command, or omit it for the demo
@@ -81,6 +82,9 @@ struct Options {
     /// Reproducible input for fixtures that use SPLITWRITE_SEED
     #[arg(long, default_value = "0")]
     seed: u64,
+    /// Also interrupt recovery at each checkpoint it reaches
+    #[arg(long)]
+    crash_recovery: bool,
     /// Maximum recovery starts after a crash, including retries on exit 75
     #[arg(long, default_value = "2", value_parser = clap::value_parser!(u8).range(1..=8))]
     attempts: u8,
@@ -100,6 +104,11 @@ fn execute(action: Action) -> Result<runner::Report> {
         } => (Some(case), options, Some(demo), worker),
         Action::Run { options, worker } => (None, options, None, worker),
     };
+    let target = case.as_deref().map(runner::Target::parse).transpose()?;
+    ensure!(
+        target.is_none() || !options.crash_recovery,
+        "use replay W.R to select one crash during recovery"
+    );
     let (program, args) = if let Some((program, args)) = worker.split_first() {
         ensure!(
             !demo.is_some_and(|d| d.fixed || matches!(d.journal, Journal::Delete)),
@@ -128,7 +137,7 @@ fn execute(action: Action) -> Result<runner::Report> {
         timeout: Duration::from_millis(options.timeout_ms),
         cancelled,
     };
-    runner::run(&worker, &options.query, options.attempts, case)
+    runner::run(&worker, &options, target)
 }
 
 fn main() -> ExitCode {

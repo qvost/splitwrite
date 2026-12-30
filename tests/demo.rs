@@ -72,3 +72,34 @@ fn replay_is_repeatable_and_rejects_missing_targets() {
         assert!(error["error"].as_str().unwrap().contains("between 1 and 3"));
     }
 }
+
+#[test]
+fn interrupting_recovery_preserves_the_completed_photo_import() {
+    for mode in ["wal", "delete"] {
+        let result = report(
+            &["demo", "--fixed", "--crash-recovery", "--journal", mode],
+            0,
+        );
+        let cases = result["cases"].as_array().unwrap();
+        assert_eq!(cases.len(), 11);
+        assert_eq!(result["failed"], 0);
+        assert!(
+            cases
+                .iter()
+                .all(|case| case["recovered"] == result["control"])
+        );
+        let replay = report(&["replay", "1.2", "--fixed", "--journal", mode], 0);
+        assert_eq!(replay["cases"].as_array().unwrap().len(), 1);
+        let case = &replay["cases"][0];
+        assert_eq!(case, &cases[2]);
+        assert_eq!(case["checkpoint"], "intent-recorded");
+        assert_eq!(case["recovery_crash"]["checkpoint"], "row-updated");
+        assert_eq!(
+            case["recovery_crash"]["after_crash"]["records"]["42"],
+            "inbox/dawn.ppm"
+        );
+    }
+    for target in ["1.0", "1.4", "4.1", "1.2.3"] {
+        assert!(report(&["replay", target, "--fixed"], 2)["error"].is_string());
+    }
+}
